@@ -10,7 +10,6 @@ import (
 	"regexp"
 	"sort"
 	"strings"
-	"sync"
 
 	"github.com/antchfx/xpath"
 	"golang.org/x/net/html/charset"
@@ -103,25 +102,37 @@ type parser struct {
 	streamNode          *Node         // Need to remember the last target node So we can clean it up upon next Read() call.
 	streamNodePrev      *Node         // Need to remember target node's prev so upon target node removal, we can restore correct prev.
 	reader              *cachedReader // Need to maintain a reference to the reader, so we can determine whether a node contains CDATA.
-	once                sync.Once
-	space2prefix        map[string]*xmlnsPrefix
-	prefixScopes        []map[string]*xmlnsPrefix
-	lineStarts          []int
+	// prefix2space is the active prefix -> namespace URI bindings. The xml
+	// prefix is always bound per the XML specification.
+	prefix2space map[string]string
+	// space2prefix holds the active URI -> prefix bindings. A URI may be bound
+	// to several prefixes; every binding is registered here so the original
+	// prefix can be recovered when serializing elements and attributes.
+	space2prefix map[string][]string
+	// prefixFrames records, per element depth, the prefix bindings shadowed by
+	// that element so they can be restored when leaving its subtree.
+	prefixFrames []*namespaceFrame
+	lineStarts   []int
 }
 
-type xmlnsPrefix struct {
-	name  string
-	level int
+// namespaceFrame remembers the prefix bindings that were active before an
+// element pushed its own xmlns declarations. Each entry stores the previous
+// URI of a rebound prefix; an empty URI means the prefix was previously
+// undeclared and has to be removed again.
+type namespaceFrame struct {
+	prefixes map[string]string
 }
 
 func createParser(r io.Reader) *parser {
 	reader := newCachedReader(bufio.NewReader(r))
 	p := &parser{
-		decoder:    xml.NewDecoder(reader),
-		doc:        &Node{Type: DocumentNode},
-		level:      0,
-		reader:     reader,
-		lineStarts: nil,
+		decoder:      xml.NewDecoder(reader),
+		doc:          &Node{Type: DocumentNode},
+		level:        0,
+		reader:       reader,
+		prefix2space: map[string]string{"xml": "http://www.w3.org/XML/1998/namespace"},
+		space2prefix: map[string][]string{"http://www.w3.org/XML/1998/namespace": {"xml"}},
+		lineStarts:   nil,
 	}
 	if p.decoder.CharsetReader == nil {
 		p.decoder.CharsetReader = charset.NewReaderLabel
@@ -140,11 +151,137 @@ func (p *parser) lineNumberAtOffset(offset int64) int {
 	})
 }
 
-func (p *parser) parse() (*Node, error) {
-	p.once.Do(func() {
-		p.space2prefix = map[string]*xmlnsPrefix{"http://www.w3.org/XML/1998/namespace": {name: "xml", level: 0}}
-	})
+// pushNamespaceFrame opens a new scope and registers the xmlns declarations
+// carried by a start element. Declarations stay active until the matching end
+// element calls popNamespaceFrame.
+func (p *parser) pushNamespaceFrame(attr []xml.Attr) {
+	frame := &namespaceFrame{prefixes: make(map[string]string)}
+	for _, att := range attr {
+		switch att.Name.Space {
+		case "xmlns":
+			// Prefixed namespace declaration: xmlns:prefix="...".
+			frame.prefixes[att.Name.Local] = p.prefix2space[att.Name.Local]
+			p.bindPrefix(att.Name.Local, att.Value)
+		case "":
+			// Default namespace declaration only when it is the bare
+			// xmlns="..."; an attribute such as p:xmlns lives in Space "p".
+			if att.Name.Local != "xmlns" {
+				continue
+			}
+			// Default namespace declaration: xmlns="...". It binds the
+			// empty prefix.
+			frame.prefixes[""] = p.prefix2space[""]
+			p.bindPrefix("", att.Value)
+		}
+	}
+	p.prefixFrames = append(p.prefixFrames, frame)
+}
 
+// popNamespaceFrame restores every prefix binding shadowed by the element
+// whose scope is being closed.
+func (p *parser) popNamespaceFrame() {
+	last := len(p.prefixFrames) - 1
+	if last < 0 {
+		return
+	}
+	frame := p.prefixFrames[last]
+	for prefix, previous := range frame.prefixes {
+		if current := p.prefix2space[prefix]; current != "" {
+			p.removeSpacePrefix(current, prefix)
+		}
+		if previous == "" {
+			delete(p.prefix2space, prefix)
+		} else {
+			p.bindPrefix(prefix, previous)
+		}
+	}
+	p.prefixFrames[last] = nil
+	p.prefixFrames = p.prefixFrames[:last]
+}
+
+// bindPrefix adds a prefix -> URI binding and registers the prefix on the
+// URI's candidate list, without duplicating entries.
+func (p *parser) bindPrefix(prefix, space string) {
+	p.prefix2space[prefix] = space
+	if prefix == "" {
+		// The default namespace must not be offered as a serialization
+		// prefix: elements in it keep an empty Prefix and rely on xmlns="...".
+		return
+	}
+	for _, candidate := range p.space2prefix[space] {
+		if candidate == prefix {
+			return
+		}
+	}
+	p.space2prefix[space] = append(p.space2prefix[space], prefix)
+}
+
+// removeSpacePrefix drops a prefix from a URI's candidate list.
+func (p *parser) removeSpacePrefix(space, prefix string) {
+	candidates := p.space2prefix[space]
+	for i, candidate := range candidates {
+		if candidate == prefix {
+			p.space2prefix[space] = append(candidates[:i], candidates[i+1:]...)
+			if len(p.space2prefix[space]) == 0 {
+				delete(p.space2prefix, space)
+			}
+			return
+		}
+	}
+}
+
+// prefixForSpace resolves the prefix bound to a namespace URI. When several
+// prefixes share the same URI, markerIndex points at the colon preceding the
+// raw source name so the prefix used by the source document is kept; an empty
+// string denotes the default namespace.
+func (p *parser) prefixForSpace(space string, markerIndex int) string {
+	// The default namespace always wins for unprefixed source names: its
+	// elements and attributes must keep an empty prefix and rely on xmlns="...".
+	if defaultSpace, ok := p.prefix2space[""]; ok && defaultSpace == space {
+		return ""
+	}
+	candidates := p.space2prefix[space]
+	switch len(candidates) {
+	case 0:
+		return ""
+	case 1:
+		return candidates[0]
+	}
+	// Several prefixes share this URI. Probe the raw source bytes directly
+	// before the given local name, instead of a substring search which would
+	// also match xmlns declarations inside the same start tag. The cache holds
+	// the whole start tag currently being decoded.
+	cached := string(p.reader.Cache())
+	if markerIndex < 1 {
+		return candidates[len(candidates)-1]
+	}
+	prefixStart := strings.LastIndexAny(cached[:markerIndex], "< \t\r\n") + 1
+	sourcePrefix := cached[prefixStart:markerIndex]
+	for _, prefix := range candidates {
+		if prefix == sourcePrefix {
+			return prefix
+		}
+	}
+	return candidates[len(candidates)-1]
+}
+
+// sourceMarkerIndex locates the colon preceding the given local name in the
+// cached raw start tag, starting the search at from. It returns -1 when the
+// name is not found or is written without a prefix.
+func (p *parser) sourceMarkerIndex(local string, from int) int {
+	cached := p.reader.Cache()
+	if from >= len(cached) {
+		return -1
+	}
+	marker := []byte(":" + local)
+	index := bytes.Index(cached[from:], marker)
+	if index < 0 {
+		return -1
+	}
+	return from + index
+}
+
+func (p *parser) parse() (*Node, error) {
 	var streamElementNodeCounter int
 	for {
 		p.reader.StartCaching()
@@ -176,42 +313,36 @@ func (p *parser) parse() (*Node, error) {
 			}
 
 			// Namespace aliases declared by this element apply only in its subtree.
-			var previous map[string]*xmlnsPrefix
-			remember := func(space string) {
-				if previous == nil {
-					previous = make(map[string]*xmlnsPrefix)
-				}
-				if _, recorded := previous[space]; !recorded {
-					previous[space] = p.space2prefix[space]
-				}
-			}
-			for _, att := range tok.Attr {
-				if att.Name.Local == "xmlns" {
-					// https://github.com/antchfx/xmlquery/issues/67
-					if prefix, ok := p.space2prefix[att.Value]; !ok || (ok && prefix.level >= p.level) {
-						remember(att.Value)
-						p.space2prefix[att.Value] = &xmlnsPrefix{name: "", level: p.level} // reset empty if exist the default namespace
-					}
-				} else if att.Name.Space == "xmlns" {
-					// maybe there are have duplicate NamespaceURL?
-					remember(att.Value)
-					p.space2prefix[att.Value] = &xmlnsPrefix{name: att.Name.Local, level: p.level}
-				}
-			}
-
-			p.prefixScopes = append(p.prefixScopes, previous)
+			p.pushNamespaceFrame(tok.Attr)
 
 			if space := tok.Name.Space; space != "" {
-				if _, found := p.space2prefix[space]; !found && p.decoder.Strict {
+				_, hasNamedPrefix := p.space2prefix[space]
+				defaultSpace, hasDefaultPrefix := p.prefix2space[""]
+				if !hasNamedPrefix && !(hasDefaultPrefix && defaultSpace == space) && p.decoder.Strict {
 					return nil, fmt.Errorf("xmlquery: invalid XML document, namespace %s is missing", space)
 				}
 			}
 
 			attributes := make([]Attr, len(tok.Attr))
+			// Attribute names only appear after the element name; locate the
+			// first whitespace ending it so a same-named element and attribute
+			// (e.g. <p:a q:a="..."/>) do not alias the same source marker.
+			searchFrom := strings.IndexAny(string(p.reader.Cache()), " \t\r\n")
+			if searchFrom < 0 {
+				searchFrom = len(p.reader.Cache())
+			}
 			for i, att := range tok.Attr {
 				name := att.Name
-				if prefix, ok := p.space2prefix[name.Space]; ok {
-					name.Space = prefix.name
+				// xmlns declarations are not in a namespace scope: their
+				// "xmlns" marker must be preserved so the attribute axis can
+				// filter them while SelectAttr and serialization keep working.
+				// A prefixed attribute such as p:xmlns is a regular attribute.
+				if att.Name.Space != "xmlns" && !(att.Name.Space == "" && att.Name.Local == "xmlns") {
+					markerIndex := p.sourceMarkerIndex(att.Name.Local, searchFrom)
+					if markerIndex >= 0 {
+						searchFrom = markerIndex + len(att.Name.Local) + 1
+					}
+					name.Space = p.prefixForSpace(att.Name.Space, markerIndex)
 				}
 				attributes[i] = Attr{
 					Name:         name,
@@ -241,12 +372,7 @@ func (p *parser) parse() (*Node, error) {
 			}
 
 			if node.NamespaceURI != "" {
-				if v, ok := p.space2prefix[node.NamespaceURI]; ok {
-					cached := string(p.reader.CacheWithLimit(len(v.name) + len(node.Data) + 2))
-					if strings.HasPrefix(cached, fmt.Sprintf("%s:%s", v.name, node.Data)) || strings.HasPrefix(cached, fmt.Sprintf("<%s:%s", v.name, node.Data)) {
-						node.Prefix = v.name
-					}
-				}
+				node.Prefix = p.prefixForSpace(node.NamespaceURI, p.sourceMarkerIndex(node.Data, 0))
 			}
 			// If we're in the streaming mode, we need to remember the node if it is the target node
 			// so that when we finish processing the node's EndElement, we know how/what to return to
@@ -267,17 +393,7 @@ func (p *parser) parse() (*Node, error) {
 			p.level++
 		case xml.EndElement:
 			p.level--
-			if last := len(p.prefixScopes) - 1; last >= 0 {
-				for space, prefix := range p.prefixScopes[last] {
-					if prefix == nil {
-						delete(p.space2prefix, space)
-					} else {
-						p.space2prefix[space] = prefix
-					}
-				}
-				p.prefixScopes[last] = nil
-				p.prefixScopes = p.prefixScopes[:last]
-			}
+			p.popNamespaceFrame()
 			// If we're in streaming mode, and we already have a potential streaming
 			// target node identified (p.streamNode != nil) then we need to check if
 			// this is the real one we want to return to caller.

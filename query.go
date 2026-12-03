@@ -239,9 +239,9 @@ func (x *NodeNavigator) MoveToParent() bool {
 
 func (x *NodeNavigator) MoveToNextAttribute() bool {
 	for i := x.attr + 1; i < len(x.curr.Attr); i++ {
-		name := x.curr.Attr[i].Name
 		// xmlns declarations belong to the XPath namespace axis, not @*.
-		if name.Space == "xmlns" || (name.Space == "" && name.Local == "xmlns") {
+		name := x.curr.Attr[i].Name
+		if name.Space == "xmlns" || (name.Space == "" && name.Local == "xmlns" && x.curr.Attr[i].NamespaceURI == "") {
 			continue
 		}
 		x.attr = i
